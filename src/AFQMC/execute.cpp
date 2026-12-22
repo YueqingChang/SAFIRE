@@ -21,6 +21,7 @@
 #include <vector>
 
 #include "AFQMC/config.h"
+#include "AFQMC/Drivers/checkpoint.hpp"
 #include "AFQMC/Drivers/run_afqmc.hpp"
 #include "AFQMC/Drivers/run_ftafqmc.hpp"
 #include "AFQMC/Drivers/average_energy.hpp"
@@ -162,9 +163,21 @@ template<MEMORY_SPACE MEM>
 void execute_simulation(std::shared_ptr<utils::mpi_context_t<boost::mpi3::communicator>> mpi,
                         AFQMCParameters const& params) {
   // every execute block appends its own stage to one results file, so a stale file from a
-  // previous run has to go before the first stage writes
+  // previous run has to go before the first stage writes; a restart keeps it, cut back to the checkpoint
+  std::string const results_filename = std::format("{}.results.h5", params.output_name);
+  std::optional<CheckpointData> restart;
+  if(!params.hdf_read_file.empty()) {
+    restart = read_checkpoint(params.hdf_read_file);
+    app_log(1, "Restart from '{}': stage {}, step {}.", params.hdf_read_file, restart->stage, restart->step);
+    utils::check(restart->stage < int(params.execute.size()), "The checkpoint is of stage {}, but the input has {}.",
+                 restart->stage, params.execute.size());
+  }
   if(mpi->comm.root()) {
-    std::filesystem::remove(std::format("{}.results.h5", params.output_name));
+    if(restart) {
+      truncate_results(params.hdf_read_file, results_filename);
+    } else {
+      std::filesystem::remove(results_filename);
+    }
   }
   mpi->comm.barrier();
 
@@ -175,11 +188,22 @@ void execute_simulation(std::shared_ptr<utils::mpi_context_t<boost::mpi3::commun
 
   // the walkers draw from stream 0 of the seed and the auxiliary fields of stage N from stream 1 + N, so that the
   // run is reproducible and the sequences are independent
-  int const seed  = resolved(params.seed, "seed");
+  // A restart draws new random numbers: the streams would otherwise repeat those of the first steps.
+  int seed = resolved(params.seed, "seed");
+  if(restart) {
+    seed = int((static_cast<long long>(seed) + 104729LL * (restart->step + 1)) % 2147483647LL);
+    app_log(1, "Restart: the random numbers are drawn from seed {}.", seed);
+  }
   auto walker_rng = std::make_shared<utils::RandomGenerator_t<HOST_MEMORY>>(utils::split_seed(seed, mpi->comm, 0));
 
   int stage_index{};
   for(auto const& stage : params.execute) {
+    // a restart skips the stages before its checkpoint's
+    if(restart && stage_index < restart->stage) {
+      app_log(1, "Stage {}: finished before the checkpoint, skipped.", stage_index);
+      ++stage_index;
+      continue;
+    }
     timers.reset_all();
     app_log(1, banner("Beginning stage initialization"));
 
@@ -193,6 +217,24 @@ void execute_simulation(std::shared_ptr<utils::mpi_context_t<boost::mpi3::commun
     int const num_walkers = resolved(stage.num_walkers, "num_walkers");
     auto const [walker0, walkerN] = FairDivideBoundary(mpi->comm.rank(), num_walkers, mpi->comm.size());
     int const nwalkers = walkerN - walker0;
+
+    // the stage of a restart starts from the walkers of the checkpoint (those of system 0); a stage the checkpoint
+    // has finished hands them on to the next one
+    bool const restarting = restart && stage_index == restart->stage;
+    int const first_step  = restarting ? restart->step : 0;
+    auto read_walkers     = [&] {
+      utils::check(num_walkers % mpi->comm.size() == 0,
+                   "A restart needs \"num_walkers\" ({}) to be a multiple of the number of MPI ranks ({}).",
+                   num_walkers, mpi->comm.size());
+      h5::file f(params.hdf_read_file, 'r');
+      return readWalkersFromHDF5<WalkerSet<MEM>>(mpi, walker_rng, walker_set_params, f, nwalkers, false);
+    };
+    if(restarting && first_step >= resolved(stage.steps, "steps")) {
+      walker_sets.insert_or_assign(walker_set_name, read_walkers());
+      app_log(1, "Stage {}: finished in the checkpoint; its walkers go on to the next stage.", stage_index);
+      ++stage_index;
+      continue;
+    }
 
     auto wavefunction_for = [&](std::string const& wfn_name, std::string const& ham_name) -> Wavefunction<MEM>& {
       return construct_wavefunction<MEM>(mpi, wavefunctions, params, wfn_name, ham_name,
@@ -212,7 +254,9 @@ void execute_simulation(std::shared_ptr<utils::mpi_context_t<boost::mpi3::commun
 
     // a walker set carried over from an earlier stage continues where it left off, so only a new
     // one is initialized from its source; it goes back to walker_sets after the stage
-    if(auto entry = walker_sets.find(walker_set_name); entry != walker_sets.end()) {
+    if(restarting) {
+      wsets.push_back(read_walkers());
+    } else if(auto entry = walker_sets.find(walker_set_name); entry != walker_sets.end()) {
       wsets.push_back(std::move(entry->second));
     } else {
       WalkerSetInitialGuess const guess = std::visit(
@@ -271,6 +315,22 @@ void execute_simulation(std::shared_ptr<utils::mpi_context_t<boost::mpi3::commun
                                   propagators, estimators, trial_wavefunctions);
     }
 
+    // the Eshifts of a restart are the checkpoint's; the further systems of correlated sampling were rebuilt from
+    // system 0 as at a reset, which is where its checkpoints are taken
+    if(restarting) {
+      utils::check(restart->Eshift.size() == Eshifts.size(), "The checkpoint holds {} systems, the stage {}.",
+                   restart->Eshift.size(), Eshifts.size());
+      Eshifts = restart->Eshift;
+      if(stage.correlated_sampling) {
+        int const R = stage.correlated_sampling->reset_interval;
+        utils::check(R > 0 && first_step >= stage.equilibration_steps &&
+                         (first_step - stage.equilibration_steps) % R == 0,
+                     "A correlated sampling stage restarts at a reset only: step {} is not one (equilibration_steps "
+                     "{}, reset_interval {}).",
+                     first_step, stage.equilibration_steps, R);
+      }
+    }
+
     // free any shared windows that were abandoned during initialization
     mpi->shared_windows.collective_free_unused();
 
@@ -278,7 +338,8 @@ void execute_simulation(std::shared_ptr<utils::mpi_context_t<boost::mpi3::commun
       run_ftafqmc<MEM>(*mpi, params.output_name, stage, Eshift, wsets[0], wavefunction, propagators[0],
                        estimators[0]);
     } else {
-      run_afqmc<MEM>(*mpi, params.output_name, stage, Eshifts, wsets, propagators, estimators, trial_wavefunctions);
+      run_afqmc<MEM>(*mpi, params.output_name, stage, Eshifts, wsets, propagators, estimators, trial_wavefunctions,
+                     stage_index, first_step);
     }
 
     walker_sets.insert_or_assign(walker_set_name, std::move(wsets[0]));

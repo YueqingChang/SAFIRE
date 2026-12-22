@@ -25,6 +25,7 @@
 #include "utilities/check.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <format>
 #include <optional>
 #include <ranges>
@@ -720,5 +721,111 @@ TEST_CASE("parameter_defaults: resolution", "[parameter_defaults]")
   }, UTEST_HAMIL, UTEST_WFN, TestFiles::RHF | TestFiles::UHF | TestFiles::NOMSD | TestFiles::ALL_SYSTEMS);
 }
 
+/// Checkpoint and restart. A plain stage of 5 steps is followed by a stage of 20 steps (10 of equilibration) that
+/// writes its results every 3 steps and a checkpoint every 5. Its final checkpoint is restarted with steps = 30, twice
+/// into the same output: the restart skips the first stage, and the second one first cuts the results file back to
+/// the checkpoint, so that both end with the bins of steps 11..30 exactly once, continuous in projection time and
+/// equal to each other. With correlated sampling of two identical systems, system 1 is rebuilt from system 0 and
+/// follows it.
+template<MEMORY_SPACE MEM>
+void execute_checkpoint_restart(std::shared_ptr<utils::mpi_context_t<boost::mpi3::communicator>> mpi, bool cs)
+{
+  std::string const pre = utils::unit_test_base() + "square_4x4_hubbard_nup5_ndn5/";
+  utils::TemporaryDirectory tmpdir;
+  std::string const out  = (tmpdir / "restart_test").string();
+  std::string const ckpt = (tmpdir / "restart_test_step20.chk.h5").string();
+
+  auto make = [&](int steps) {
+    AFQMCParameters params{};
+    params.seed          = 463;
+    params.output_name   = out;
+    params.hamiltonians  = {HamiltonianParameters{.name = "ham", .filename = pre + "ham_collinear_cont_spin.h5"},
+                            HamiltonianParameters{.name = "ham_copy", .filename = pre + "ham_collinear_cont_spin.h5"}};
+    params.wavefunctions = {WavefunctionParameters{.name = "wfn", .filename = pre + "uhf_U0.1_wfn_nup5_ndn5.h5"},
+                            WavefunctionParameters{.name = "wfn_copy", .filename = pre + "uhf_U0.1_wfn_nup5_ndn5.h5"}};
+    ExecuteParameters first{.wavefunction = std::string{"wfn"}, .hamiltonian = std::string{"ham"},
+                            .steps = 5, .equilibration_steps = 0,
+                            .timestep = 0.01, .num_walkers = 8 * mpi->comm.size()};
+    first.measure_interval = 1;
+    ExecuteParameters second{.wavefunction = std::string{"wfn"}, .hamiltonian = std::string{"ham"},
+                             .steps = steps, .equilibration_steps = 10,
+                             .timestep = 0.01, .num_walkers = 8 * mpi->comm.size()};
+    second.population_control_interval = 1;
+    second.measure_interval            = 1;
+    second.results_interval            = 3;
+    second.checkpoint_interval         = 5;
+    if(cs) {
+      second.correlated_sampling = CorrelatedSamplingParameters{
+          .systems        = {CorrelatedSystemParameters{.hamiltonian  = std::string{"ham_copy"},
+                                                        .wavefunction = std::string{"wfn_copy"}}},
+          .reset_interval = 5};
+    }
+    params.execute = {first, second};
+    return params;
+  };
+
+  std::string const group = cs ? "Stage1/System0" : "Stage1";
+  auto read = [&]<typename T>(std::string const& path, T) {
+    h5::file file(out + ".results.h5", 'r');
+    h5::group root(file);
+    nda::array<T, 1> bins;
+    h5::read(root, "Measurements/" + path + "/bins", bins);
+    return bins;
+  };
+
+  AFQMCParameters original = make(20);
+  resolve_defaults(original, *mpi);
+  execute_simulation<MEM>(mpi, original);
+  if(mpi->comm.root()) {
+    std::filesystem::copy_file(out + ".chk.h5", ckpt);
+  }
+  mpi->comm.barrier();
+
+  std::vector<nda::array<ComplexType, 1>> energies;
+  for(int run = 0; run < 2; ++run) {
+    AFQMCParameters restart = make(30);
+    restart.hdf_read_file   = ckpt;
+    resolve_defaults(restart, *mpi);
+    execute_simulation<MEM>(mpi, restart);
+
+    if(mpi->comm.root()) {
+      CHECK(read("Stage0/Energy", ComplexType{}).size() == 5);
+      auto const e  = read(group + "/Energy", ComplexType{});
+      auto const pt = read(group + "/ProjectionTime", RealType{});
+      REQUIRE(e.size() == 20);
+      REQUIRE(pt.size() == 20);
+      for(long i = 0; i < 20; ++i) {
+        CHECK(std::abs(pt(i) - 0.01 * (i + 11)) < 1e-12);
+      }
+      if(cs) {
+        auto const e1 = read("Stage1/System1/Energy", ComplexType{});
+        REQUIRE(e1.size() == 20);
+        for(long i = 0; i < 20; ++i) {
+          CHECK(std::abs(e1(i) - e(i)) <= 1e-8 * std::abs(e(i)));
+        }
+      }
+      energies.push_back(e);
+    }
+    mpi->comm.barrier();
+  }
+  if(mpi->comm.root()) {
+    for(long i = 0; i < 20; ++i) {
+      CHECK(std::abs(energies[1](i) - energies[0](i)) <= 1e-8 * std::abs(energies[0](i)));
+    }
+  }
+  mpi->comm.barrier();
+}
+
+TEST_CASE("execute: checkpoint and restart", "[execute]")
+{
+  auto& mpi = utils::make_unit_test_mpi_context();
+
+  for(bool cs : {false, true}) {
+    execute_checkpoint_restart<HOST_MEMORY>(mpi, cs);
+#if defined(ENABLE_DEVICE)
+    execute_checkpoint_restart<DEVICE_MEMORY>(mpi, cs);
+#endif
+  }
+}
 
 } // namespace sfqmc

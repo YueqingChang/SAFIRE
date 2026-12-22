@@ -27,6 +27,7 @@
 
 #include "AFQMC/config.h"
 #include "AFQMC/Drivers/average_energy.hpp"
+#include "AFQMC/Drivers/checkpoint.hpp"
 #include "AFQMC/Drivers/run_afqmc.hpp"
 #include "AFQMC/Utilities/AFQMCTimer.h"
 #include "AFQMC/Walkers/correlated_population_control.hpp"
@@ -100,7 +101,9 @@ void run_afqmc(utils::mpi_context_t<boost::mpi3::communicator>& mpi,
                std::vector<WalkerSet<MEM>>& wsets,
                std::vector<Propagator<MEM>>& propagators,
                std::vector<Estimators<MEM>>& estimators,
-               std::vector<Wavefunction<MEM>*> const& wavefunctions) {
+               std::vector<Wavefunction<MEM>*> const& wavefunctions,
+               int stage_index,
+               int first_step) {
   int const M    = int(wsets.size());
   auto const& cs = exec.correlated_sampling;
   utils::check(cs || M == 1, "run_afqmc: {} systems, but the stage has no \"correlated_sampling\" block.", M);
@@ -148,10 +151,39 @@ void run_afqmc(utils::mpi_context_t<boost::mpi3::communicator>& mpi,
   app_log(2, "{}", head);
   app_log(2, hrule(log_width));
 
+  // the results file takes the complete bins of every system, a checkpoint the walkers of system 0 and the Eshift of
+  // every system: a correlated sampling checkpoint is taken right after a reset, when systems 1..M-1 follow from 0
+  std::string const results_filename = std::format("{}.results.h5", output_name);
+  std::string const checkpoint_filename =
+      exec.hdf_write_file.empty() ? std::format("{}.chk.h5", output_name) : exec.hdf_write_file;
+  auto write_results = [&] {
+    if(mpi.comm.root()) {
+      for(auto& est : estimators) {
+        est.write(results_filename);
+      }
+    }
+  };
+  auto checkpoint = [&](int next_step) {
+    write_results();
+    write_checkpoint(mpi, checkpoint_filename, CheckpointData{stage_index, next_step, Eshift}, wsets[0],
+                     results_filename);
+    app_log(2, "Checkpoint written to '{}' at step {}.", checkpoint_filename, next_step);
+  };
+
+  if(first_step > 0) {
+    app_log(1, "Restart at step {} of {}.", first_step, steps);
+    // back propagation starts its window at the restart, as it does at the end of equilibration
+    if(first_step >= exec.equilibration_steps) {
+      for(int m = 0; m < M; ++m) {
+        estimators[m].equilibrated(first_step - 1, wsets[m]);
+      }
+    }
+  }
+
   RealType qsum = 0.0;
   int qcount    = 0;
   int nreset    = 0;
-  for(int step = 0; step < steps; ++step) {
+  for(int step = first_step; step < steps; ++step) {
     auto step_time = timers.step.start();
     for(int m = 0; m < M; ++m) {
       propagators[m].Propagate(wsets[m], Eshift[m]);
@@ -204,6 +236,14 @@ void run_afqmc(utils::mpi_context_t<boost::mpi3::communicator>& mpi,
       ++nreset;
     }
 
+    if(exec.checkpoint_interval > 0 && step < steps - 1 &&
+       (cs ? step >= exec.equilibration_steps && (step - exec.equilibration_steps + 1) % exec.checkpoint_interval == 0
+           : (step + 1) % exec.checkpoint_interval == 0)) {
+      checkpoint(step + 1);
+    } else if(exec.results_interval > 0 && (step + 1) % exec.results_interval == 0) {
+      write_results();
+    }
+
     if(step % log_interval == 0 || step == steps - 1) {
       const double e0 = propagators[0].growthEnergy();
       const auto now  = std::chrono::current_zone()->to_local(
@@ -233,13 +273,12 @@ void run_afqmc(utils::mpi_context_t<boost::mpi3::communicator>& mpi,
     app_log(1, "Correlated sampling: {} resets of systems 1..{} from system 0.", nreset, M - 1);
   }
 
-  if(mpi.comm.root()) {
-    std::string results_filename = std::format("{}.results.h5", output_name);
-    for(auto& est : estimators) {
-      est.write(results_filename);
-    }
-    app_log(1, "Results written to '{}'.", results_filename);
+  if(exec.checkpoint_interval > 0) {
+    checkpoint(steps);
+  } else {
+    write_results();
   }
+  app_log(1, "Results written to '{}'.", results_filename);
 
   for(int m = 0; m < M; ++m) {
     propagators[m].printBoundStatistics(Eshift[m]);
@@ -260,7 +299,7 @@ void run_afqmc(utils::mpi_context_t<boost::mpi3::communicator>& mpi,
   template void run_afqmc<M>(utils::mpi_context_t<boost::mpi3::communicator>&, std::string const&,             \
                              ExecuteParameters const&, std::vector<RealType>, std::vector<WalkerSet<M>>&,      \
                              std::vector<Propagator<M>>&, std::vector<Estimators<M>>&,                         \
-                             std::vector<Wavefunction<M>*> const&);
+                             std::vector<Wavefunction<M>*> const&, int, int);
 
 __inst__(HOST_MEMORY)
 #if defined(ENABLE_DEVICE)

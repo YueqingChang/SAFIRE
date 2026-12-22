@@ -61,6 +61,7 @@ The following tree shows every parameter of the job file. Below, we will list th
 * ``driver``
 * ``output_name``
 * ``seed``
+* ``hdf_read_file``
 * ``wavefunctions`` list
 
   * ``name``
@@ -112,6 +113,9 @@ The following tree shows every parameter of the job file. Below, we will list th
   * ``num_walkers`` required
   * ``initial_Eshift``
   * ``Eshift_relaxation_factor``
+  * ``results_interval``
+  * ``checkpoint_interval``
+  * ``hdf_write_file``
   * ``estimators``
 
     * ``energy``
@@ -182,6 +186,9 @@ At the top level, we have the following general parameters.
    * - **seed**
      - random
      - The seed for the random number generator. Can be used to reproduce simulations with the same random number stream. To reproduce an existing calculation, you can reuse the seed in its log and run it with the same number of MPI tasks.
+   * - **hdf_read_file**
+     - none
+     - Restart from a checkpoint written by an execute block's ``checkpoint_interval`` (relative to the job file). The execute blocks before the checkpoint's are skipped, and its block continues from the checkpoint's walkers, energy shifts and step; ``<output_name>.results.h5`` is kept and cut back to the bins it held at the checkpoint. The restart draws new random numbers (the seed is shifted by the step), so it continues the run in distribution, not bit for bit. ``num_walkers`` has to be a multiple of the number of MPI tasks; the other inputs, ``steps`` excepted, have to be those of the original run. Ground state driver only.
 
 The remaining top-level entries are the subblocks ``execute``, ``wavefunctions``, ``hamiltonians``, ``walker_sets``, and ``propagators``.
 
@@ -250,6 +257,15 @@ An execute block represents one execution stage of an AFQMC calculation. It cont
    * - **Eshift_relaxation_factor**
      - set so that :math:`E_\mathrm{shift}` relaxes on a scale of **equilibration_steps**/10 steps
      - The fraction :math:`d` of the gap to the average energy that the energy shift closes once per step of the equilibration phase under the update :math:`E_\mathrm{shift} \mathrel{+}= d (E - E_\mathrm{shift})`.
+   * - **results_interval**
+     - 0
+     - Every ``results_interval`` steps the complete bins measured so far are appended to ``<output_name>.results.h5``, so that the results file grows during the run. 0 writes it at the end of the stage only. Ground state driver only.
+   * - **checkpoint_interval**
+     - 0
+     - Every ``checkpoint_interval`` steps, and at the end of the stage, the results file is brought up to date and a checkpoint (walkers, energy shifts, step) is written to ``hdf_write_file``, from which ``hdf_read_file`` restarts. With ``correlated_sampling`` it has to be a multiple of ``reset_interval`` and is counted from the end of equilibration, so that every checkpoint is taken right after a reset: it holds the walkers of system 0, and the further systems are rebuilt from them. A back propagation window open at a checkpoint starts again after a restart, and a partially filled bin is not kept. 0 writes no checkpoints. Ground state driver only.
+   * - **hdf_write_file**
+     - ``<output_name>.chk.h5``
+     - The checkpoint file. Every checkpoint replaces the previous one.
 
 .. _correlated_sampling_block:
 

@@ -16,6 +16,8 @@
 
 #pragma once
 
+#include <hdf5.h>
+
 #include <filesystem>
 #include <format>
 #include <functional>
@@ -131,6 +133,9 @@ public:
     
     if(std::filesystem::exists(path)) {
       std::filesystem::copy(path, tmppath, std::filesystem::copy_options::overwrite_existing);
+    } else {
+      // a temporary left by a run that died between writing and renaming it must not be appended to
+      std::filesystem::remove(tmppath);
     }
 
     {
@@ -144,7 +149,11 @@ public:
       h5::group meas_group = utils::h5_open_or_create(root, "Measurements");
       measurements_.write(meas_group);
       if(reset_interval_) {
-        h5::h5_write_attribute(utils::h5_open_or_create(meas_group, stage_group_), "reset_interval", *reset_interval_);
+        // results_interval and checkpoints come here more than once; the attribute is constant and written once
+        h5::group stage = utils::h5_open_or_create(meas_group, stage_group_);
+        if(H5Aexists(h5::hid_t(stage), "reset_interval") <= 0) {
+          h5::h5_write_attribute(stage, "reset_interval", *reset_interval_);
+        }
       }
     }
 

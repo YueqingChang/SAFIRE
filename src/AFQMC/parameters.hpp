@@ -331,11 +331,21 @@ struct ExecuteParameters {
 
   // ground state driver only: propagate further systems correlated with this one
   std::optional<CorrelatedSamplingParameters> correlated_sampling{};
+
+  // ground state driver only. Every results_interval steps the complete bins measured so far are appended to the
+  // results file, so that it grows during the run; 0 = only at the end of the stage
+  int results_interval{0};
+  // ground state driver only. Every checkpoint_interval steps, and at the end of the stage, the walkers, Eshift and
+  // the step are written to hdf_write_file (default `<output_name>.chk.h5`), from which hdf_read_file restarts;
+  // 0 = no checkpoints
+  int checkpoint_interval{0};
+  std::string hdf_write_file{};
 };
 SAFIRE_DEFINE_PARAMETERS(ExecuteParameters, walker_set, wavefunction, hamiltonian, propagator, estimators, steps,
                          equilibration_steps, binsize, sweeps, population_control_interval,
                          walker_ortho_interval, measure_interval, print_sweep_step,
-                         timestep, num_walkers, Eshift_relaxation_factor, initial_Eshift, correlated_sampling);
+                         timestep, num_walkers, Eshift_relaxation_factor, initial_Eshift, correlated_sampling,
+                         results_interval, checkpoint_interval, hdf_write_file);
 
 
 struct AFQMCParameters {
@@ -351,6 +361,10 @@ struct AFQMCParameters {
   // resolve_defaults draws one, so a run can always be reproduced from the printed parameters
   std::optional<int> seed{};
 
+  // restart from a checkpoint written by an execute block's checkpoint_interval: the stages before the checkpoint's
+  // are skipped, and its stage continues from the checkpoint's walkers, Eshift and step
+  std::string hdf_read_file{};
+
   std::vector<ExecuteParameters> execute{};
 
   // blocks declared outside of an execute block have to be named, so that an execute block can refer to them
@@ -359,8 +373,8 @@ struct AFQMCParameters {
   std::vector<HamiltonianParameters> hamiltonians{};
   std::vector<PropagatorParameters> propagators{};
 };
-SAFIRE_DEFINE_PARAMETERS(AFQMCParameters, driver, output_name, seed, execute, walker_sets, wavefunctions,
-                         hamiltonians, propagators);
+SAFIRE_DEFINE_PARAMETERS(AFQMCParameters, driver, output_name, seed, hdf_read_file, execute, walker_sets,
+                         wavefunctions, hamiltonians, propagators);
 
 
 /// Parses the input json file. An input that does not name its output is named after the input file itself.

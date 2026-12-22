@@ -333,7 +333,22 @@ void resolve_defaults(AFQMCParameters& params, utils::mpi_context_t<mpi3::commun
     utils::check(*exec.num_walkers >= mpi.comm.size(),
                  "\"num_walkers\" ({}) has to be at least the number of MPI ranks ({}), so that every rank has a walker.",
                  *exec.num_walkers, mpi.comm.size());
+    utils::check(exec.results_interval >= 0 && exec.checkpoint_interval >= 0,
+                 "\"results_interval\" and \"checkpoint_interval\" have to be >= 0 (0 = off).");
+    utils::check(params.driver != DriverType::ftafqmc || (exec.results_interval == 0 && exec.checkpoint_interval == 0),
+                 "\"results_interval\" and \"checkpoint_interval\" are ground state driver options.");
+    // a correlated sampling checkpoint holds the walkers of system 0 only: the further systems are rebuilt from them
+    // on restart as at a reset, so a checkpoint is only taken right after a reset
+    if(exec.correlated_sampling && exec.checkpoint_interval > 0) {
+      int const R = exec.correlated_sampling->reset_interval;
+      utils::check(R > 0 && exec.checkpoint_interval % R == 0,
+                   "\"checkpoint_interval\" ({}) of a correlated sampling stage has to be a multiple of its "
+                   "\"reset_interval\" ({} > 0): checkpoints are taken at resets.",
+                   exec.checkpoint_interval, R);
+    }
   }
+  utils::check(params.driver != DriverType::ftafqmc || params.hdf_read_file.empty(),
+               "\"hdf_read_file\": the finite temperature driver cannot restart from a checkpoint.");
 
   // 1. draw a seed unless the input gave one, so that print_parameters reports a value that
   //    reproduces the run

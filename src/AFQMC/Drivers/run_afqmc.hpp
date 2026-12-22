@@ -45,6 +45,11 @@ namespace sfqmc::afqmc {
 /// system keeping its ratio to that weight), Eshift is relaxed per system, and with reset_interval > 0 the systems
 /// m >= 1 restart from the walkers of system 0 every reset_interval steps after equilibration. System m writes to
 /// the group `Stage<N>/System<m>`.
+///
+/// The run starts at `first_step` (> 0 on a restart from a checkpoint). With `exec.results_interval` the complete
+/// bins are appended to the results file every results_interval steps; with `exec.checkpoint_interval` a checkpoint
+/// of stage `stage_index` (checkpoint.hpp) is written every checkpoint_interval steps (with correlated sampling:
+/// counted from the end of equilibration, so right after a reset) and at the end of the stage.
 template<MEMORY_SPACE MEM>
 void run_afqmc(utils::mpi_context_t<boost::mpi3::communicator>& mpi,
                std::string const& output_name,
@@ -53,7 +58,9 @@ void run_afqmc(utils::mpi_context_t<boost::mpi3::communicator>& mpi,
                std::vector<WalkerSet<MEM>>& wsets,
                std::vector<Propagator<MEM>>& propagators,
                std::vector<Estimators<MEM>>& estimators,
-               std::vector<Wavefunction<MEM>*> const& wavefunctions);
+               std::vector<Wavefunction<MEM>*> const& wavefunctions,
+               int stage_index = 0,
+               int first_step  = 0);
 
 /// Dynamic reset (Chen et al., Fig. 4): every system m >= 1 takes over the walkers of system 0, reweighted to its own
 /// trial wavefunction, w_m = w_0 |<T_m|phi>/<T_0|phi>|, with the overlaps and local energies of wavefunctions[m]; the
